@@ -1,7 +1,12 @@
-Options -Indexes
+# Blokir akses langsung ke kode; gambar (includes/img) tetap dapat dimuat.
 <IfModule mod_authz_core.c>
-  <FilesMatch "(?i)(\.sql$|\.zip$|\.rar$|\.7z$|\.bak$|\.log$|\.env$)">
+  <FilesMatch "\.(php|sql|md|json)$">
     Require all denied
   </FilesMatch>
 </IfModule>
 
+<IfModule mod_authz_core.c>
+  <Files "hosting-config.php">
+    Require all denied
+  </Files>
+</IfModule>
