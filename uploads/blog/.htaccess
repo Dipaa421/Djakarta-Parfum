@@ -1,0 +1,6 @@
+# Folder unggahan gambar blog: hanya file gambar yang boleh dilayani, tidak ada eksekusi skrip.
+<FilesMatch "\.(php|phtml|phar|pl|py|cgi|sh)$">
+    Require all denied
+</FilesMatch>
+Options -Indexes -ExecCGI
+php_flag engine off

@@ -1,0 +1,12 @@
+# Blokir akses langsung ke kode; gambar (includes/img) tetap dapat dimuat.
+<IfModule mod_authz_core.c>
+  <FilesMatch "\.(php|sql|md|json)$">
+    Require all denied
+  </FilesMatch>
+</IfModule>
+
+<IfModule mod_authz_core.c>
+  <Files "hosting-config.php">
+    Require all denied
+  </Files>
+</IfModule>
