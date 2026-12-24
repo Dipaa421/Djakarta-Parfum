@@ -1,16 +1,14 @@
 <?php
-// Ringkasan produk favorit pelanggan (wishlist). Baca-saja; izin: modul Pelanggan.
-$activePage = 'pelanggan';
-$pageTitle = 'Favorit Pelanggan';
-require __DIR__ . '/_header.php';
-$rows = $pdo->query("SELECT p.id, p.nama, p.gambar, p.is_demo, b.nama AS brand, COUNT(w.id_user) AS jml
-    FROM wishlist w JOIN products p ON p.id = w.id_produk LEFT JOIN brands b ON b.id = p.brand_id" . (adminDataScope() === 'real' ? ' WHERE p.is_demo = 0' : '') . "
-    GROUP BY p.id, p.nama, p.gambar, p.is_demo, b.nama ORDER BY jml DESC, p.nama LIMIT 100")->fetchAll();
-$total = (int)$pdo->query('SELECT COUNT(*) FROM wishlist')->fetchColumn();
+require_once '../includes/session.php';
+require_once '../includes/db.php';
+require_once '../includes/functions.php';
+require_once '../includes/dp_account.php';
+$user = dpRequireUser($pdo);
+$st = $pdo->prepare(dpProductSelect($pdo) . ' JOIN wishlist w ON w.id_produk = p.id WHERE w.id_user = ? AND ' . DP_ACTIVE_SQL . ' ORDER BY w.created_at DESC');
+$st->execute([(int)$user['id_user']]); $rows = $st->fetchAll();
+dpAccountStart($pdo, $user, 'favorit', 'Favorit Saya');
 ?>
-<div class="breadcrumb">Dashboard / Pelanggan / Favorit</div>
-<div class="page-heading"><div><strong>Favorit Pelanggan</strong><p>Produk yang paling banyak disimpan pelanggan (<?= $total ?> simpanan).</p></div></div>
-<section class="panel data-card"><div class="table-scroll"><table class="table-modern"><thead><tr><th>Produk</th><th>Brand</th><th>Disimpan oleh</th></tr></thead><tbody>
-<?php foreach ($rows as $r): ?><tr><td><strong><?= e($r['nama']) ?></strong> <?= $r['is_demo'] ? '<span class="tag-pill">DEMO</span>' : '' ?></td><td><?= e($r['brand'] ?? '—') ?></td><td><?= (int)$r['jml'] ?> pelanggan</td></tr>
-<?php endforeach; if (!$rows): ?><tr><td colspan="3"><div class="empty-state"><strong>Belum ada favorit.</strong></div></td></tr><?php endif; ?></tbody></table></div></section>
-<?php require __DIR__ . '/_footer.php'; ?>
+<h1>Favorit Saya</h1>
+<?php if (!$rows): ?><div class="dp-empty"><p><b>Belum ada produk favorit.</b></p><p>Tekan ikon hati pada produk untuk menyimpannya di sini.</p><a class="dp-btn dp-btn-dark" href="../katalog.php">Jelajahi Katalog</a></div>
+<?php else: $ids = array_column($rows, 'id'); ?><div class="dp-grid c3"><?php foreach ($rows as $p) echo dpProductCard($pdo, $p, '../', array_map('intval', $ids)); ?></div><?php endif; ?>
+<?php dpAccountEnd($pdo); ?>

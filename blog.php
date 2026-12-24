@@ -1,230 +1,1252 @@
 <?php
-$activePage = 'blog';
-$pageTitle = 'Blog & Berita';
-require __DIR__ . '/_header.php';   // login admin + RBAC (GET=blog.view, POST=blog.edit)
-require_once __DIR__ . '/../includes/blog_content.php';
+require_once '../includes/session.php';
+require_once '../includes/db.php';
+require_once '../includes/functions.php';
 
-$ready = shopHasTable($pdo, 'blog_posts') && shopHasTable($pdo, 'blog_categories');
-$adminId = (int)($_SESSION['admin_id'] ?? 0);
+// =====================================================
+// KONFIGURASI
+// =====================================================
+$base = '../';
+$activeNav = 'blog';
 
-if ($ready && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    $savedFile = null;
-    try {
-        adminRequirePostCsrf();
-        $action = (string)($_POST['action'] ?? '');
-        $id = (int)($_POST['id'] ?? 0);
-        $cur = null;
-        if ($id > 0) {
-            $q = $pdo->prepare('SELECT * FROM blog_posts WHERE id = ?'); $q->execute([$id]); $cur = $q->fetch();
-            if (!$cur) throw new RuntimeException('Artikel tidak ditemukan.');
-        }
-        $now = shopNowString();
+function blogEscape($value)
+{
+    return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+}
 
-        if ($action === 'save') {
-            $judul = trim((string)($_POST['judul'] ?? ''));
-            $slugIn = trim((string)($_POST['slug'] ?? ''));
-            $kat = trim((string)($_POST['kategori'] ?? ''));
-            $ring = trim((string)($_POST['ringkasan'] ?? ''));
-            $isi = trim((string)($_POST['isi'] ?? ''));
-            $penulis = trim((string)($_POST['penulis'] ?? ''));
-            $status = (string)($_POST['status'] ?? 'draft');
-            $tgl = trim((string)($_POST['published_at'] ?? ''));
-            $unggulan = !empty($_POST['unggulan']) ? 1 : 0;
-            if ($judul === '' || mb_strlen($judul) > 200) throw new RuntimeException('Judul wajib diisi (maksimal 200 karakter).');
-            $cat = $pdo->prepare('SELECT COUNT(*) FROM blog_categories WHERE nama = ?'); $cat->execute([$kat]);
-            if ($kat === '' || (int)$cat->fetchColumn() === 0) throw new RuntimeException('Pilih kategori artikel.');
-            if ($ring === '' || mb_strlen($ring) > 500) throw new RuntimeException('Ringkasan wajib diisi (maksimal 500 karakter).');
-            if (mb_strlen($isi) < 50) throw new RuntimeException('Isi artikel minimal 50 karakter.');
-            if (mb_strlen($isi) > 60000) throw new RuntimeException('Isi artikel terlalu panjang (maksimal 60.000 karakter).');
-            if ($penulis === '' || mb_strlen($penulis) > 100) throw new RuntimeException('Nama penulis wajib diisi (maksimal 100 karakter).');
-            if (!isset(BLOG_STATUS[$status])) throw new RuntimeException('Status artikel tidak valid.');
-            $pubTs = $tgl !== '' ? strtotime($tgl) : false;
-            if ($tgl !== '' && !$pubTs) throw new RuntimeException('Format tanggal publikasi tidak valid.');
-            $pubDb = $pubTs ? date('Y-m-d H:i:00', $pubTs) : null;
-            if ($status === 'published' && !$pubDb) $pubDb = $cur && $cur['published_at'] ? $cur['published_at'] : $now;
+function blogUrl($params = [])
+{
+    $query = array_merge($_GET, $params);
 
-            $slug = blogUniqueSlug($pdo, $slugIn !== '' ? $slugIn : $judul, $id);
-            $img = $cur['gambar'] ?? null;
-            $savedFile = blogSaveUpload($_FILES['gambar'] ?? []);
-            if ($savedFile) $img = $savedFile;
-            elseif (!empty($_POST['hapus_gambar'])) $img = null;
-
-            $pdo->beginTransaction();
-            if ($unggulan) $pdo->prepare('UPDATE blog_posts SET unggulan = 0 WHERE id <> ?')->execute([$id]);
-            $wt = blogReadTime($isi);
-            if ($cur) {
-                $pdo->prepare('UPDATE blog_posts SET judul=?, slug=?, kategori=?, ringkasan=?, isi=?, gambar=?, penulis=?, status=?, unggulan=?, waktu_baca=?, published_at=?, updated_by=?, updated_at=NOW() WHERE id=?')
-                    ->execute([$judul, $slug, $kat, $ring, $isi, $img, $penulis, $status, $unggulan, $wt, $pubDb, $adminId ?: null, $id]);
-            } else {
-                $pdo->prepare('INSERT INTO blog_posts (judul, slug, kategori, ringkasan, isi, gambar, penulis, status, unggulan, waktu_baca, published_at, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-                    ->execute([$judul, $slug, $kat, $ring, $isi, $img, $penulis, $status, $unggulan, $wt, $pubDb, $adminId ?: null]);
-            }
-            $pdo->commit();
-            if ($cur && ($savedFile || !empty($_POST['hapus_gambar'])) && $cur['gambar'] !== $img) blogDeleteLocalImage($cur['gambar']);
-            adminLog($pdo, 'blog', $cur ? 'Edit artikel' : 'Tambah artikel', $judul . ' [' . $status . ']');
-            adminFlash('success', 'Artikel "' . $judul . '" ' . ($status === 'published' ? 'disimpan dan diterbitkan.' : 'disimpan sebagai ' . strtolower(BLOG_STATUS[$status]) . '.'));
-        } elseif (in_array($action, ['publish', 'unpublish', 'archive', 'delete'], true) && $cur) {
-            if ($action === 'publish') {
-                $pdo->prepare("UPDATE blog_posts SET status='published', published_at = COALESCE(published_at, ?), updated_by=?, updated_at=NOW() WHERE id=?")->execute([$now, $adminId ?: null, $id]);
-                adminFlash('success', 'Artikel diterbitkan.');
-            } elseif ($action === 'unpublish') {
-                $pdo->prepare("UPDATE blog_posts SET status='draft', updated_by=?, updated_at=NOW() WHERE id=?")->execute([$adminId ?: null, $id]);
-                adminFlash('success', 'Publikasi dibatalkan. Artikel kembali menjadi draft dan tidak tampil bagi pelanggan.');
-            } elseif ($action === 'archive') {
-                $pdo->prepare("UPDATE blog_posts SET status='archived', unggulan=0, updated_by=?, updated_at=NOW() WHERE id=?")->execute([$adminId ?: null, $id]);
-                adminFlash('success', 'Artikel diarsipkan.');
-            } else {
-                $pdo->prepare('DELETE FROM blog_posts WHERE id = ?')->execute([$id]);
-                blogDeleteLocalImage($cur['gambar']);
-                adminFlash('success', 'Artikel dihapus permanen.');
-            }
-            adminLog($pdo, 'blog', ['publish' => 'Terbitkan artikel', 'unpublish' => 'Batalkan publikasi', 'archive' => 'Arsipkan artikel', 'delete' => 'Hapus artikel'][$action], $cur['judul']);
-        } elseif ($action === 'cat_add') {
-            $nm = trim((string)($_POST['nama'] ?? ''));
-            if ($nm === '' || mb_strlen($nm) > 60) throw new RuntimeException('Nama kategori wajib diisi (maksimal 60 karakter).');
-            $d = $pdo->prepare('SELECT COUNT(*) FROM blog_categories WHERE nama = ? OR slug = ?'); $d->execute([$nm, blogSlugify($nm)]);
-            if ((int)$d->fetchColumn() > 0) throw new RuntimeException('Kategori sudah ada.');
-            $pdo->prepare('INSERT INTO blog_categories (nama, slug, urutan) VALUES (?,?, (SELECT COALESCE(MAX(x.urutan),0)+1 FROM (SELECT urutan FROM blog_categories) x))')->execute([$nm, blogSlugify($nm)]);
-            adminLog($pdo, 'blog', 'Tambah kategori', $nm);
-            adminFlash('success', 'Kategori "' . $nm . '" ditambahkan.');
-        } elseif ($action === 'cat_toggle' || $action === 'cat_delete') {
-            $cid = (int)($_POST['cid'] ?? 0);
-            $c = $pdo->prepare('SELECT * FROM blog_categories WHERE id = ?'); $c->execute([$cid]); $cat = $c->fetch();
-            if (!$cat) throw new RuntimeException('Kategori tidak ditemukan.');
-            if ($action === 'cat_toggle') {
-                $pdo->prepare('UPDATE blog_categories SET aktif = 1 - aktif WHERE id = ?')->execute([$cid]);
-                adminFlash('success', 'Status kategori diperbarui.');
-            } else {
-                $n = $pdo->prepare('SELECT COUNT(*) FROM blog_posts WHERE kategori = ?'); $n->execute([$cat['nama']]);
-                if ((int)$n->fetchColumn() > 0) throw new RuntimeException('Kategori masih dipakai artikel. Nonaktifkan saja atau pindahkan artikelnya.');
-                $pdo->prepare('DELETE FROM blog_categories WHERE id = ?')->execute([$cid]);
-                adminFlash('success', 'Kategori dihapus.');
-            }
-            adminLog($pdo, 'blog', $action === 'cat_toggle' ? 'Ubah status kategori' : 'Hapus kategori', $cat['nama']);
-        } else throw new RuntimeException('Aksi tidak dikenali.');
-    } catch (Throwable $ex) {
-        if ($pdo->inTransaction()) $pdo->rollBack();
-        if ($savedFile) blogDeleteLocalImage($savedFile);   // jangan menyisakan file yatim bila penyimpanan gagal
-        adminFlash('error', $ex->getMessage());
+    // Saat mengganti kategori atau pencarian, kembali ke halaman pertama.
+    if (isset($params['category']) || isset($params['q'])) {
+        $query['page'] = 1;
     }
-    adminRedirect('blog.php');
+
+    $query = array_filter($query, function ($value) {
+        return $value !== '' && $value !== null;
+    });
+
+    return 'blog.php' . ($query ? '?' . http_build_query($query) : '');
 }
 
-$csrf = adminCsrfToken();
-$statusFilter = (string)($_GET['status'] ?? '');
-$search = trim((string)($_GET['q'] ?? ''));
-$rows = []; $cats = []; $edit = null; $sum = ['n' => 0, 'published' => 0, 'draft' => 0, 'archived' => 0];
-if ($ready) {
-    $cats = blogCategoryList($pdo, false);
-    foreach ($pdo->query('SELECT status, COUNT(*) c FROM blog_posts GROUP BY status')->fetchAll() as $r) { $sum[$r['status']] = (int)$r['c']; $sum['n'] += (int)$r['c']; }
-    $sql = 'SELECT id, judul, slug, kategori, gambar, penulis, status, unggulan, published_at, updated_at FROM blog_posts WHERE 1=1'; $par = [];
-    if (isset(BLOG_STATUS[$statusFilter])) { $sql .= ' AND status = ?'; $par[] = $statusFilter; }
-    if ($search !== '') { $sql .= ' AND (judul LIKE ? OR kategori LIKE ? OR penulis LIKE ?)'; $like = '%' . str_replace(['%', '_'], ['\\%', '\\_'], $search) . '%'; array_push($par, $like, $like, $like); }
-    $st = $pdo->prepare($sql . ' ORDER BY COALESCE(published_at, created_at) DESC, id DESC LIMIT 200'); $st->execute($par); $rows = $st->fetchAll();
-    $eid = (int)($_GET['edit'] ?? 0);
-    if ($eid > 0) { $q = $pdo->prepare('SELECT * FROM blog_posts WHERE id = ?'); $q->execute([$eid]); $edit = $q->fetch() ?: null; }
+// =====================================================
+// DATA ARTIKEL — dari database (dikelola di Admin > Konten Website > Blog & Berita)
+// Hanya artikel berstatus "published" dan sudah jatuh tempo terbit yang pernah dibaca di sini.
+// Draft / diarsipkan / terjadwal tidak dapat dibuka walau slug-nya ditebak.
+// =====================================================
+require_once '../includes/blog_content.php';
+
+$blogReady = shopHasTable($pdo, 'blog_posts');
+$blogNow = shopNowString();
+$blogCols = 'id, judul, slug, kategori, ringkasan, gambar, penulis, waktu_baca, published_at';
+
+function blogMap(array $r): array
+{
+    $img = blogImageUrl($r['gambar'] ?? '', '../');
+    return [
+        'slug' => $r['slug'],
+        'title' => $r['judul'],
+        'category' => $r['kategori'],
+        'date' => $r['published_at'],
+        'read_time' => (int) $r['waktu_baca'],
+        'image' => $img !== '' ? $img : '../assets/logo-round.png',
+        'excerpt' => $r['ringkasan'],
+        'body' => $r['isi'] ?? '',
+        'author' => $r['penulis'] ?? '',
+    ];
 }
-$showForm = $ready && (isset($_GET['baru']) || $edit) && rbacCan('blog.edit');
-$f = fn(string $k, string $d = '') => $edit ? (string)($edit[$k] ?? $d) : $d;
+
+// =====================================================
+// FILTER DAN PENCARIAN
+// =====================================================
+$categories = ['Semua'];
+if ($blogReady) {
+    foreach ($pdo->query('SELECT nama FROM blog_categories WHERE aktif = 1 ORDER BY urutan, nama')->fetchAll(PDO::FETCH_COLUMN) as $c) {
+        $categories[] = $c;
+    }
+}
+
+$selectedCategory = trim((string) ($_GET['category'] ?? ''));
+$keyword = trim((string) ($_GET['q'] ?? ''));
+$keyword = mb_substr($keyword, 0, 80);
+$page = max(1, (int) ($_GET['page'] ?? 1));
+$perPage = 6;
+
+$displayArticles = [];
+$totalArticles = 0;
+$featuredArticle = null;
+$currentArticle = null;
+$slug = trim((string) ($_GET['artikel'] ?? ''));
+
+if ($blogReady) {
+    $where = blogPublicWhere();
+    $params = [$blogNow];
+    if ($selectedCategory !== '' && $selectedCategory !== 'Semua') {
+        $where .= ' AND kategori = ?';
+        $params[] = $selectedCategory;
+    }
+    if ($keyword !== '') {
+        $like = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $keyword) . '%';
+        $where .= ' AND (judul LIKE ? OR ringkasan LIKE ? OR kategori LIKE ?)';
+        array_push($params, $like, $like, $like);
+    }
+    $cnt = $pdo->prepare("SELECT COUNT(*) FROM blog_posts WHERE $where");
+    $cnt->execute($params);
+    $totalArticles = (int) $cnt->fetchColumn();
+}
+
+$totalPages = max(1, (int) ceil($totalArticles / $perPage));
+if ($page > $totalPages) {
+    $page = $totalPages;
+}
+$offset = ($page - 1) * $perPage;
+
+if ($blogReady && $totalArticles > 0) {
+    $st = $pdo->prepare("SELECT $blogCols FROM blog_posts WHERE $where ORDER BY published_at DESC, id DESC LIMIT $perPage OFFSET $offset");
+    $st->execute($params);
+    $displayArticles = array_map('blogMap', $st->fetchAll());
+}
+
+// =====================================================
+// ARTIKEL DETAIL (berdasarkan slug)
+// =====================================================
+if ($blogReady && $slug !== '') {
+    $st = $pdo->prepare('SELECT ' . $blogCols . ', isi FROM blog_posts WHERE slug = ? AND ' . blogPublicWhere() . ' LIMIT 1');
+    $st->execute([$slug, $blogNow]);
+    $row = $st->fetch();
+    if ($row) {
+        $currentArticle = blogMap($row);
+    } else {
+        http_response_code(404);
+    }
+}
+
+// Artikel unggulan: yang ditandai unggulan, jika tidak ada maka yang terbaru.
+if ($blogReady) {
+    $st = $pdo->prepare('SELECT ' . $blogCols . ' FROM blog_posts WHERE ' . blogPublicWhere() . ' ORDER BY unggulan DESC, published_at DESC, id DESC LIMIT 1');
+    $st->execute([$blogNow]);
+    $row = $st->fetch();
+    $featuredArticle = $row ? blogMap($row) : null;
+}
+
 ?>
-<?php if (!empty($flashItems)): ?><div data-flash="<?=e(json_encode($flashItems, JSON_UNESCAPED_UNICODE))?>" hidden></div><?php endif; ?>
-<div class="breadcrumb">Dashboard / Konten Website / Blog &amp; Berita</div>
-<div class="page-heading"><div><strong>Blog &amp; Berita</strong><p>Artikel yang tampil di halaman Blog pelanggan. Hanya artikel berstatus <b>Terbit</b> yang terlihat publik; draft dan arsip tidak dapat dibuka lewat URL.</p></div>
-    <?php if ($ready && !$showForm && rbacCan('blog.edit')): ?><div class="heading-actions"><a class="btn btn-primary" href="blog.php?baru=1" data-nav><?=adminIcon('plus')?>Tambah Artikel</a></div><?php endif; ?></div>
 
-<?php if (!$ready): ?>
-<section class="panel data-card"><div class="empty-state"><strong>Tabel blog belum tersedia.</strong>Jalankan <code>migrations/20261201_voucher_blog_pesan_qris.sql</code> (lihat docs/PANDUAN-IMPLEMENTASI.md).</div></section>
-<?php else: ?>
+<!DOCTYPE html>
+<html lang="id">
 
-<section class="stats-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">
-    <?php foreach ([['Total Artikel', $sum['n'], 'metric-brown', 'brown', 'file-text'], ['Terbit', $sum['published'], 'metric-darkgreen', 'darkgreen', 'eye'], ['Draft', $sum['draft'], 'metric-orange', 'orange', 'edit'], ['Diarsipkan', $sum['archived'], 'metric-purple', 'purple', 'inbox']] as [$l, $v, $c, $ic, $i]): ?>
-    <article class="metric-card <?=$c?>"><div class="metric-top"><div><div class="metric-label"><?=e($l)?></div><div class="metric-value"><?=(int)$v?></div></div><div class="metric-icon <?=$ic?>"><?=adminIcon($i)?></div></div></article>
-    <?php endforeach; ?>
-</section>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-<?php if ($showForm): ?>
-<section class="panel form-panel" style="margin:13px 0">
-    <div class="panel-head"><div class="panel-title-wrap"><span class="panel-title-icon"><?=adminIcon('file-text')?></span><div><div class="panel-title"><?=$edit ? 'Edit Artikel' : 'Artikel Baru'?></div><div class="panel-sub">Pisahkan paragraf dengan baris kosong. <code>## Subjudul</code> untuk subjudul, <code>- item</code> untuk daftar.</div></div></div></div>
-    <form method="post" enctype="multipart/form-data" novalidate id="blogForm">
-        <input type="hidden" name="csrf" value="<?=e($csrf)?>"><input type="hidden" name="action" value="save"><input type="hidden" name="id" value="<?=$edit ? (int)$edit['id'] : 0?>">
-        <div class="form-group-grid">
-            <div class="form-group full"><label class="form-label" for="judul">Judul artikel</label><input class="form-input" id="judul" name="judul" maxlength="200" required value="<?=e($f('judul'))?>"></div>
-            <div class="form-group"><label class="form-label" for="slug">Slug URL</label><input class="form-input" id="slug" name="slug" maxlength="150" value="<?=e($f('slug'))?>" placeholder="otomatis dari judul"><div class="form-hint">Otomatis dari judul; boleh diubah. Alamat: <code>user/blog.php?artikel=<span id="slugPrev"><?=e($f('slug', 'slug-artikel'))?></span></code></div></div>
-            <div class="form-group"><label class="form-label" for="kategori">Kategori</label><select class="form-select" id="kategori" name="kategori" required><option value="">Pilih kategori</option><?php foreach ($cats as $c): if (!$c['aktif'] && $f('kategori') !== $c['nama']) continue; ?><option value="<?=e($c['nama'])?>" <?=$f('kategori') === $c['nama'] ? 'selected' : ''?>><?=e($c['nama'])?></option><?php endforeach; ?></select></div>
-            <div class="form-group full"><label class="form-label" for="gambar">Gambar cover / thumbnail <small class="muted">(JPG/PNG/WEBP, maks. 3 MB, min. 400×200 px)</small></label>
-                <input class="form-input" id="gambar" name="gambar" type="file" accept="image/jpeg,image/png,image/webp">
-                <?php if ($edit && $edit['gambar']): ?><img class="img-preview" src="../<?=e(blogImageUrl($edit['gambar']))?>" alt="Cover saat ini" onerror="this.style.display='none'"><br><label><input type="checkbox" name="hapus_gambar" value="1"> Hapus gambar</label><?php endif; ?>
-                <img class="img-preview" id="imgPrev" alt="" hidden></div>
-            <div class="form-group full"><label class="form-label" for="ringkasan">Ringkasan</label><textarea class="form-input" id="ringkasan" name="ringkasan" rows="2" maxlength="500" required><?=e($f('ringkasan'))?></textarea></div>
-            <div class="form-group full"><label class="form-label" for="isi">Isi artikel</label><textarea class="form-input" id="isi" name="isi" rows="14" required><?=e($f('isi'))?></textarea><div class="form-hint">Waktu baca dihitung otomatis.</div></div>
-            <div class="form-group"><label class="form-label" for="penulis">Nama penulis</label><input class="form-input" id="penulis" name="penulis" maxlength="100" required value="<?=e($f('penulis', 'Tim Djakarta Parfum'))?>"></div>
-            <div class="form-group"><label class="form-label" for="published_at">Tanggal publikasi</label><input class="form-input" id="published_at" name="published_at" type="datetime-local" value="<?=$edit && $edit['published_at'] ? e(date('Y-m-d\TH:i', strtotime($edit['published_at']))) : ''?>"><div class="form-hint">Kosong = sekarang saat diterbitkan. Tanggal mendatang = tayang terjadwal.</div></div>
-            <div class="form-group"><label class="form-label" for="status">Status</label><select class="form-select" id="status" name="status"><?php foreach (BLOG_STATUS as $k => $l): ?><option value="<?=$k?>" <?=$f('status', 'draft') === $k ? 'selected' : ''?>><?=e($l)?></option><?php endforeach; ?></select></div>
-            <div class="form-group"><label class="form-label">&nbsp;</label><label><input type="checkbox" name="unggulan" value="1" <?=$edit && (int)$edit['unggulan'] === 1 ? 'checked' : ''?>> Jadikan artikel unggulan</label></div>
-        </div>
-        <div class="form-actions"><a class="btn btn-ghost" href="blog.php" data-nav>Batal</a><button class="btn btn-primary" type="submit"><?=adminIcon('check')?>Simpan Artikel</button></div>
-    </form>
-    <script>
-    (function(){
-        var t=document.getElementById('judul'),s=document.getElementById('slug'),p=document.getElementById('slugPrev'),touched=<?=$edit ? 'true' : 'false'?>;
-        function slug(x){return x.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,150)}
-        s.addEventListener('input',function(){touched=true;p.textContent=slug(s.value)||'slug-artikel'});
-        t.addEventListener('input',function(){if(!touched){s.value=slug(t.value);p.textContent=s.value||'slug-artikel'}});
-        var g=document.getElementById('gambar'),i=document.getElementById('imgPrev');
-        g.addEventListener('change',function(){var f=g.files[0];if(f&&f.type.indexOf('image/')===0){i.src=URL.createObjectURL(f);i.hidden=false}else i.hidden=true});
-    })();
-    </script>
-</section>
-<?php endif; ?>
+    <title>
+        <?= $currentArticle
+            ? blogEscape($currentArticle['title']) . ' — Djakarta Parfum'
+            : 'Blog & Berita — Djakarta Parfum'
+        ?>
+    </title>
 
-<section class="panel data-card" style="margin-top:13px">
-    <div class="toolbar"><form class="filter-bar toolbar-left" method="get" data-autosubmit>
-        <input class="filter-input" type="search" name="q" value="<?=e($search)?>" placeholder="Cari judul, kategori, penulis..." aria-label="Cari artikel">
-        <select class="filter-select" name="status" aria-label="Filter status"><option value="">Semua status</option><?php foreach (BLOG_STATUS as $k => $l): ?><option value="<?=$k?>" <?=$statusFilter === $k ? 'selected' : ''?>><?=e($l)?></option><?php endforeach; ?></select>
-        <?php if ($statusFilter !== '' || $search !== ''): ?><a class="btn btn-ghost btn-sm" href="blog.php" data-nav>Reset</a><?php endif; ?>
-    </form><div class="toolbar-right"><span class="muted"><?=count($rows)?> artikel</span></div></div>
-    <div class="table-scroll"><table class="table-modern"><thead><tr><th>Artikel</th><th>Kategori</th><th>Penulis</th><th>Tanggal terbit</th><th>Status</th><th style="text-align:right">Aksi</th></tr></thead><tbody>
-    <?php if ($rows): foreach ($rows as $r): $s = $r['status']; $sched = $s === 'published' && $r['published_at'] && $r['published_at'] > shopNowString(); ?>
-        <tr>
-            <td style="max-width:380px"><div style="display:flex;gap:10px;align-items:center"><?php if ($r['gambar']): ?><img class="thumb-sm" src="../<?=e(blogImageUrl($r['gambar']))?>" alt="" loading="lazy" onerror="this.style.display='none'"><?php endif; ?><div><strong><?=e($r['judul'])?></strong><?=(int)$r['unggulan'] ? ' <span class="muted">· unggulan</span>' : ''?><br><small class="muted"><?=e($r['slug'])?></small></div></div></td>
-            <td><?=e($r['kategori'])?></td><td><?=e($r['penulis'])?></td>
-            <td><?=$r['published_at'] ? e(date('d M Y H:i', strtotime($r['published_at']))) : '<span class="muted">—</span>'?></td>
-            <td><span class="order-status <?=$s === 'published' ? ($sched ? 'pending' : 'completed') : ($s === 'draft' ? 'pending' : 'cancelled')?>"><?=$sched ? 'Terjadwal' : e(BLOG_STATUS[$s] ?? $s)?></span></td>
-            <td><div class="row-actions">
-                <?php if ($s === 'published' && !$sched): ?><a class="btn btn-ghost btn-sm" href="../user/blog.php?artikel=<?=e(rawurlencode($r['slug']))?>" target="_blank" rel="noopener">Lihat</a><?php endif; ?>
-                <?php if (rbacCan('blog.edit')): ?>
-                <a class="btn btn-ghost btn-sm" href="blog.php?edit=<?=(int)$r['id']?>" data-nav><?=adminIcon('edit')?>Edit</a>
-                <?php foreach ($s === 'published' ? [['unpublish', 'Batalkan Publikasi']] : [['publish', 'Terbitkan']] as [$a, $l]): ?>
-                <form method="post"><input type="hidden" name="csrf" value="<?=e($csrf)?>"><input type="hidden" name="id" value="<?=(int)$r['id']?>"><input type="hidden" name="action" value="<?=$a?>"><button class="btn btn-ghost btn-sm" type="submit"><?=$l?></button></form>
-                <?php endforeach; ?>
-                <?php if ($s !== 'archived'): ?><form method="post" data-confirm="Arsipkan &quot;<?=e($r['judul'])?>&quot;? Artikel tidak tampil bagi pelanggan." data-confirm-title="Arsipkan Artikel" data-confirm-ok="Arsipkan"><input type="hidden" name="csrf" value="<?=e($csrf)?>"><input type="hidden" name="id" value="<?=(int)$r['id']?>"><input type="hidden" name="action" value="archive"><button class="btn btn-ghost btn-sm" type="submit">Arsipkan</button></form><?php endif; ?>
-                <form method="post" data-confirm="Hapus permanen &quot;<?=e($r['judul'])?>&quot;? Tindakan ini tidak dapat dibatalkan." data-confirm-title="Hapus Artikel" data-confirm-ok="Hapus" data-confirm-danger><input type="hidden" name="csrf" value="<?=e($csrf)?>"><input type="hidden" name="id" value="<?=(int)$r['id']?>"><input type="hidden" name="action" value="delete"><button class="btn btn-ghost btn-sm" type="submit">Hapus</button></form>
+    <link
+        href="../assets/vendor/bootstrap/bootstrap.min.css"
+        rel="stylesheet">
+
+    <link
+        rel="stylesheet"
+        href="../assets/vendor/bootstrap-icons/bootstrap-icons.css">
+
+    <style>
+        :root {
+            --blog-brown: #1b1917;
+            --blog-dark: #211e1a;
+            --blog-deep: #1d1c19;
+            --blog-light: #faf9f7;
+            --blog-cream: #eae6df;
+            --blog-border: #dfd9cc;
+            --blog-muted: #6f665a;
+            --blog-gold: #c6aa79;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            background: #f8f7f5;
+            color: var(--blog-dark);
+            font-family: 'Segoe UI', Arial, sans-serif;
+        }
+
+        a {
+            text-decoration: none;
+        }
+
+        .blog-container {
+            width: 100%;
+            max-width: 1380px;
+            margin: 0 auto;
+            padding: 35px 35px 70px;
+        }
+
+        /* HERO */
+        .blog-hero {
+            position: relative;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            min-height: 290px;
+            padding: 45px 50px;
+            margin-bottom: 35px;
+            border-radius: 24px;
+            background:
+                radial-gradient(circle at 85% 15%,
+                    rgba(213, 164, 106, 0.30),
+                    transparent 35%),
+                linear-gradient(120deg,
+                    #f5f3ef 0%,
+                    #e3ded4 55%,
+                    #d2c9b8 100%);
+            border: 1px solid #ddd7ca;
+            box-shadow: 0 12px 35px rgba(76, 43, 23, 0.07);
+        }
+
+        .blog-hero::before {
+            content: "";
+            position: absolute;
+            width: 300px;
+            height: 300px;
+            right: -80px;
+            top: -100px;
+            border: 1px solid rgba(27, 25, 23, 0.13);
+            border-radius: 50%;
+        }
+
+        .blog-hero::after {
+            content: "";
+            position: absolute;
+            width: 210px;
+            height: 210px;
+            right: 80px;
+            bottom: -150px;
+            border-radius: 50%;
+            background: rgba(27, 25, 23, 0.08);
+        }
+
+        .blog-hero-content {
+            position: relative;
+            z-index: 2;
+            max-width: 700px;
+        }
+
+        .blog-eyebrow {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 14px;
+            margin-bottom: 16px;
+            border: 1px solid rgba(27, 25, 23, 0.18);
+            border-radius: 999px;
+            background: rgba(255, 250, 242, 0.75);
+            color: var(--blog-brown);
+            font-size: 12px;
+            font-weight: 700;
+        }
+
+        .blog-hero h1 {
+            margin: 0;
+            color: var(--blog-deep);
+            font-size: clamp(32px, 4vw, 48px);
+            font-weight: 850;
+            letter-spacing: -1.4px;
+            line-height: 1.12;
+        }
+
+        .blog-hero p {
+            max-width: 570px;
+            margin: 15px 0 0;
+            color: #bd9652;
+            font-size: 15px;
+            line-height: 1.7;
+        }
+
+        .blog-hero-decoration {
+            position: absolute;
+            right: 70px;
+            bottom: 30px;
+            z-index: 1;
+            color: rgba(17, 16, 15, 0.15);
+            font-size: 125px;
+            transform: rotate(-12deg);
+        }
+
+        /* FEATURED */
+        .featured-card {
+            display: grid;
+            grid-template-columns: 1.05fr 1fr;
+            overflow: hidden;
+            margin-bottom: 45px;
+            border: 1px solid var(--blog-border);
+            border-radius: 20px;
+            background: #fff;
+            box-shadow: 0 8px 28px rgba(76, 43, 23, 0.06);
+        }
+
+        .featured-image {
+            position: relative;
+            min-height: 330px;
+            overflow: hidden;
+            background: var(--blog-cream);
+        }
+
+        .featured-image img {
+            width: 100%;
+            height: 100%;
+            min-height: 330px;
+            object-fit: cover;
+            display: block;
+            transition: transform 0.5s ease;
+        }
+
+        .featured-card:hover .featured-image img {
+            transform: scale(1.04);
+        }
+
+        .featured-label {
+            position: absolute;
+            top: 18px;
+            left: 18px;
+            padding: 7px 12px;
+            border-radius: 999px;
+            background: var(--blog-deep);
+            color: #f5f3ef;
+            font-size: 11px;
+            font-weight: 700;
+        }
+
+        .featured-content {
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            padding: 38px 42px;
+        }
+
+        .article-meta {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+            color: var(--blog-muted);
+            font-size: 12px;
+        }
+
+        .article-meta i {
+            color: var(--blog-brown);
+        }
+
+        .featured-content h2 {
+            margin: 15px 0 12px;
+            color: var(--blog-deep);
+            font-size: clamp(23px, 2.5vw, 31px);
+            font-weight: 800;
+            line-height: 1.3;
+        }
+
+        .featured-content p {
+            margin: 0 0 23px;
+            color: #817064;
+            font-size: 14px;
+            line-height: 1.75;
+        }
+
+        .blog-button {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 9px;
+            width: fit-content;
+            padding: 11px 19px;
+            border: 0;
+            border-radius: 9px;
+            background: var(--blog-brown);
+            color: white;
+            font-size: 13px;
+            font-weight: 700;
+            transition: 0.2s ease;
+        }
+
+        .blog-button:hover {
+            background: var(--blog-deep);
+            color: white;
+            transform: translateY(-2px);
+        }
+
+        /* SECTION HEADER */
+        .blog-section-heading {
+            display: flex;
+            align-items: flex-end;
+            justify-content: space-between;
+            gap: 20px;
+            margin-bottom: 20px;
+        }
+
+        .blog-section-heading h2 {
+            margin: 0;
+            color: var(--blog-deep);
+            font-size: 25px;
+            font-weight: 800;
+        }
+
+        .blog-section-heading p {
+            margin: 5px 0 0;
+            color: var(--blog-muted);
+            font-size: 13px;
+        }
+
+        /* FILTER */
+        .blog-filter {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+            margin-bottom: 22px;
+        }
+
+        .blog-category {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 36px;
+            padding: 0 15px;
+            border: 1px solid var(--blog-border);
+            border-radius: 999px;
+            background: #fff;
+            color: var(--blog-brown);
+            font-size: 12px;
+            font-weight: 650;
+            transition: 0.2s ease;
+        }
+
+        .blog-category:hover {
+            background: var(--blog-cream);
+            border-color: #cac0ac;
+            color: var(--blog-deep);
+        }
+
+        .blog-category.active {
+            background: var(--blog-brown);
+            border-color: var(--blog-brown);
+            color: #fff;
+        }
+
+        /* SEARCH */
+        .blog-search {
+            display: flex;
+            gap: 8px;
+            width: 100%;
+            max-width: 420px;
+            margin-bottom: 25px;
+        }
+
+        .blog-search input {
+            flex: 1;
+            min-width: 0;
+            height: 42px;
+            padding: 0 14px;
+            border: 1px solid var(--blog-border);
+            border-radius: 9px;
+            outline: none;
+            background: white;
+            color: var(--blog-dark);
+            font-size: 13px;
+        }
+
+        .blog-search input:focus {
+            border-color: var(--blog-brown);
+            box-shadow: 0 0 0 3px rgba(27, 25, 23, 0.08);
+        }
+
+        .blog-search button {
+            width: 45px;
+            height: 42px;
+            border: 0;
+            border-radius: 9px;
+            background: var(--blog-brown);
+            color: white;
+        }
+
+        /* ARTICLE GRID */
+        .blog-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 22px;
+        }
+
+        .blog-card {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+            overflow: hidden;
+            border: 1px solid var(--blog-border);
+            border-radius: 15px;
+            background: #fff;
+            transition:
+                transform 0.25s ease,
+                box-shadow 0.25s ease,
+                border-color 0.25s ease;
+        }
+
+        .blog-card:hover {
+            transform: translateY(-5px);
+            border-color: #d2c9b8;
+            box-shadow: 0 12px 28px rgba(76, 43, 23, 0.10);
+        }
+
+        .blog-card-image {
+            position: relative;
+            height: 220px;
+            overflow: hidden;
+            background: var(--blog-cream);
+        }
+
+        .blog-card-image img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+            transition: transform 0.4s ease;
+        }
+
+        .blog-card:hover .blog-card-image img {
+            transform: scale(1.05);
+        }
+
+        .blog-card-category {
+            position: absolute;
+            left: 13px;
+            top: 13px;
+            padding: 6px 10px;
+            border: 1px solid rgba(255, 255, 255, 0.4);
+            border-radius: 999px;
+            background: rgba(255, 250, 242, 0.94);
+            color: var(--blog-brown);
+            font-size: 10px;
+            font-weight: 750;
+        }
+
+        .blog-card-body {
+            display: flex;
+            flex-direction: column;
+            flex: 1;
+            padding: 20px;
+        }
+
+        .blog-card-body h3 {
+            margin: 11px 0 9px;
+            color: var(--blog-deep);
+            font-size: 17px;
+            font-weight: 800;
+            line-height: 1.45;
+        }
+
+        .blog-card-body h3 a {
+            color: inherit;
+        }
+
+        .blog-card-body h3 a:hover {
+            color: var(--blog-brown);
+        }
+
+        .blog-card-body p {
+            margin: 0 0 17px;
+            color: #847467;
+            font-size: 13px;
+            line-height: 1.7;
+        }
+
+        .blog-card-footer {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-top: auto;
+            padding-top: 13px;
+            border-top: 1px solid #ece8e0;
+        }
+
+        .blog-card-footer span {
+            color: var(--blog-muted);
+            font-size: 11px;
+        }
+
+        .blog-read-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            color: var(--blog-brown);
+            font-size: 12px;
+            font-weight: 750;
+        }
+
+        .blog-read-link:hover {
+            color: var(--blog-deep);
+        }
+
+        /* EMPTY */
+        .blog-empty {
+            padding: 55px 20px;
+            border: 1px dashed var(--blog-border);
+            border-radius: 15px;
+            background: var(--blog-light);
+            text-align: center;
+        }
+
+        .blog-empty i {
+            display: block;
+            margin-bottom: 12px;
+            color: #c2a572;
+            font-size: 42px;
+        }
+
+        .blog-empty h3 {
+            color: var(--blog-deep);
+            font-size: 20px;
+            font-weight: 800;
+        }
+
+        .blog-empty p {
+            color: var(--blog-muted);
+            font-size: 13px;
+        }
+
+        /* PAGINATION */
+        .blog-pagination {
+            display: flex;
+            justify-content: center;
+            margin-top: 35px;
+        }
+
+        .blog-pagination .pagination {
+            gap: 6px;
+        }
+
+        .blog-pagination .page-link {
+            min-width: 37px;
+            border: 1px solid var(--blog-border);
+            border-radius: 8px !important;
+            background: white;
+            color: var(--blog-brown);
+            text-align: center;
+            font-size: 12px;
+        }
+
+        .blog-pagination .page-link:hover {
+            background: var(--blog-cream);
+        }
+
+        .blog-pagination .page-item.active .page-link {
+            border-color: var(--blog-brown);
+            background: var(--blog-brown);
+            color: white;
+        }
+
+        /* DETAIL ARTICLE */
+        .article-detail {
+            max-width: 900px;
+            margin: 0 auto;
+        }
+
+        .article-back {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 25px;
+            color: var(--blog-brown);
+            font-size: 13px;
+            font-weight: 700;
+        }
+
+        .article-detail-header {
+            margin-bottom: 25px;
+        }
+
+        .article-detail-header h1 {
+            margin: 15px 0;
+            color: var(--blog-deep);
+            font-size: clamp(30px, 4vw, 43px);
+            font-weight: 850;
+            line-height: 1.25;
+            letter-spacing: -0.8px;
+        }
+
+        .article-detail-image {
+            width: 100%;
+            max-height: 480px;
+            margin-bottom: 30px;
+            border-radius: 18px;
+            object-fit: cover;
+        }
+
+        .article-content {
+            color: #3e3a34;
+            font-size: 16px;
+            line-height: 1.9;
+        }
+
+        .article-content p {
+            margin-bottom: 20px;
+        }
+
+        .article-detail-category {
+            display: inline-flex;
+            padding: 7px 12px;
+            border-radius: 999px;
+            background: var(--blog-cream);
+            color: var(--blog-brown);
+            font-size: 11px;
+            font-weight: 750;
+        }
+
+        /* RESPONSIVE */
+        @media (max-width: 1000px) {
+            .blog-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            .featured-content {
+                padding: 28px;
+            }
+
+            .blog-hero-decoration {
+                right: 20px;
+                font-size: 100px;
+            }
+        }
+
+        @media (max-width: 700px) {
+            .blog-container {
+                padding: 22px 17px 45px;
+            }
+
+            .blog-hero {
+                min-height: 240px;
+                padding: 30px 25px;
+                border-radius: 18px;
+            }
+
+            .blog-hero h1 {
+                font-size: 33px;
+            }
+
+            .blog-hero p {
+                max-width: 85%;
+                font-size: 13px;
+            }
+
+            .blog-hero-decoration {
+                right: 10px;
+                bottom: 10px;
+                font-size: 75px;
+            }
+
+            .featured-card {
+                grid-template-columns: 1fr;
+            }
+
+            .featured-image,
+            .featured-image img {
+                min-height: 230px;
+                height: 230px;
+            }
+
+            .featured-content {
+                padding: 25px;
+            }
+
+            .blog-section-heading {
+                align-items: flex-start;
+                flex-direction: column;
+            }
+
+            .blog-grid {
+                grid-template-columns: 1fr;
+                gap: 17px;
+            }
+
+            .blog-card-image {
+                height: 230px;
+            }
+
+            .blog-search {
+                max-width: 100%;
+            }
+
+            .article-detail-header h1 {
+                font-size: 30px;
+            }
+
+            .article-content {
+                font-size: 14px;
+            }
+        }
+
+        /* TOMBOL KEMBALI */
+        .blog-back {
+            display: inline-flex;
+            align-items: center;
+            gap: 9px;
+
+            padding: 10px 17px;
+            margin-bottom: 22px;
+
+            border: 1px solid var(--blog-border);
+            border-radius: 10px;
+
+            background: #fff;
+            color: var(--blog-brown);
+
+            font-size: 13px;
+            font-weight: 700;
+
+            transition: all 0.25s ease;
+        }
+
+        .blog-back:hover {
+            background: var(--blog-brown);
+            border-color: var(--blog-brown);
+            color: #fff;
+
+            transform: translateX(-3px);
+        }
+    </style>
+</head>
+
+<body>
+
+
+
+    <main>
+        <div class="blog-container">
+
+            <?php if ($currentArticle): ?>
+
+                <!-- =================================================
+                     DETAIL ARTIKEL
+                ================================================== -->
+
+                <article class="article-detail">
+
+                    <a href="blog.php" class="article-back">
+                        <i class="bi bi-arrow-left"></i>
+                        Kembali ke Blog
+                    </a>
+
+                    <div class="article-detail-header">
+
+                        <span class="article-detail-category">
+                            <?= blogEscape($currentArticle['category']) ?>
+                        </span>
+
+                        <h1>
+                            <?= blogEscape($currentArticle['title']) ?>
+                        </h1>
+
+                        <div class="article-meta">
+                            <span>
+                                <i class="bi bi-calendar3 me-1"></i>
+                                <?= date(
+                                    'd M Y',
+                                    strtotime($currentArticle['date'])
+                                ) ?>
+                            </span>
+
+                            <span>
+                                <i class="bi bi-clock me-1"></i>
+                                <?= (int) $currentArticle['read_time'] ?> menit baca
+                            </span>
+                        </div>
+
+                    </div>
+
+                    <img
+                        src="<?= blogEscape($currentArticle['image']) ?>"
+                        alt="<?= blogEscape($currentArticle['title']) ?>"
+                        class="article-detail-image">
+
+                    <div class="article-content">
+
+                        <?= blogRender($currentArticle['body']) ?>
+
+                    </div>
+
+                    <div class="mt-5 pt-4 border-top">
+
+                        <a href="blog.php" class="blog-button">
+                            <i class="bi bi-journal-text"></i>
+                            Jelajahi Artikel Lainnya
+                        </a>
+
+                    </div>
+
+                </article>
+
+            <?php else: ?>
+
+                <!-- =================================================
+                     HERO BLOG
+                ================================================== -->
+
+                <a href="indexUser.php" class="blog-back">
+                    <i class="bi bi-arrow-left"></i>
+                    Kembali ke Beranda
+                </a>
+
+                <section class="blog-hero">
+
+                    <div class="blog-hero-content">
+
+                        <div class="blog-eyebrow">
+                            <i class="bi bi-journal-richtext"></i>
+                            DJAKARTA PARFUM JOURNAL
+                        </div>
+
+                        <h1>
+                            Cerita, Rasa,<br>
+                            dan Inspirasi.
+                        </h1>
+
+                        <p>
+                            Temukan panduan aroma, tips merawat parfum,
+                            dan kabar terbaru dari Djakarta Parfum.
+                        </p>
+
+                    </div>
+
+                    <i class="bi bi-book blog-hero-decoration"></i>
+
+                </section>
+
+                <!-- =================================================
+                     FEATURED ARTICLE
+                ================================================== -->
+
+                <?php if ($featuredArticle): ?>
+                <section class="featured-card">
+
+                    <a
+                        href="blog.php?artikel=<?= urlencode($featuredArticle['slug']) ?>"
+                        class="featured-image">
+
+                        <img
+                            src="<?= blogEscape($featuredArticle['image']) ?>"
+                            alt="<?= blogEscape($featuredArticle['title']) ?>">
+
+                        <span class="featured-label">
+                            <i class="bi bi-stars me-1"></i>
+                            Artikel Pilihan
+                        </span>
+
+                    </a>
+
+                    <div class="featured-content">
+
+                        <div class="article-meta">
+
+                            <span>
+                                <i class="bi bi-tag me-1"></i>
+                                <?= blogEscape($featuredArticle['category']) ?>
+                            </span>
+
+                            <span>
+                                <i class="bi bi-calendar3 me-1"></i>
+                                <?= date(
+                                    'd M Y',
+                                    strtotime($featuredArticle['date'])
+                                ) ?>
+                            </span>
+
+                        </div>
+
+                        <h2>
+                            <?= blogEscape($featuredArticle['title']) ?>
+                        </h2>
+
+                        <p>
+                            <?= blogEscape($featuredArticle['excerpt']) ?>
+                        </p>
+
+                        <a
+                            href="blog.php?artikel=<?= urlencode($featuredArticle['slug']) ?>"
+                            class="blog-button">
+
+                            Baca Artikel
+                            <i class="bi bi-arrow-right"></i>
+
+                        </a>
+
+                    </div>
+
+                </section>
                 <?php endif; ?>
-            </div></td>
-        </tr>
-    <?php endforeach; else: ?>
-        <tr><td colspan="6"><div class="empty-state"><strong>Belum ada artikel.</strong><?=$statusFilter !== '' || $search !== '' ? 'Tidak ada artikel yang cocok dengan filter.' : 'Tulis artikel pertama lewat tombol Tambah Artikel.'?></div></td></tr>
-    <?php endif; ?>
-    </tbody></table></div>
-</section>
 
-<section class="panel data-card" style="margin-top:13px">
-    <div class="panel-head"><div class="panel-title-wrap"><span class="panel-title-icon"><?=adminIcon('category')?></span><div><div class="panel-title">Kategori Artikel</div><div class="panel-sub">Kategori nonaktif tidak muncul sebagai pilihan baru.</div></div></div></div>
-    <div style="padding:14px 16px">
-        <?php if (rbacCan('blog.edit')): ?>
-        <form method="post" class="filter-bar" style="margin-bottom:12px"><input type="hidden" name="csrf" value="<?=e($csrf)?>"><input type="hidden" name="action" value="cat_add">
-            <input class="filter-input" name="nama" maxlength="60" required placeholder="Nama kategori baru" aria-label="Nama kategori"><button class="btn btn-primary btn-sm" type="submit"><?=adminIcon('plus')?>Tambah</button></form>
-        <?php endif; ?>
-        <div style="display:flex;flex-wrap:wrap;gap:8px">
-        <?php foreach ($cats as $c): ?>
-            <span style="display:inline-flex;align-items:center;gap:6px;border:1px solid #dfd9cc;border-radius:999px;padding:4px 6px 4px 12px;background:<?=$c['aktif'] ? '#fff' : '#efece6'?>"><?=e($c['nama'])?>
-            <?php if (rbacCan('blog.edit')): ?>
-                <form method="post" style="display:inline"><input type="hidden" name="csrf" value="<?=e($csrf)?>"><input type="hidden" name="action" value="cat_toggle"><input type="hidden" name="cid" value="<?=(int)$c['id']?>"><button class="btn btn-ghost btn-sm" type="submit"><?=$c['aktif'] ? 'Nonaktifkan' : 'Aktifkan'?></button></form>
-                <form method="post" style="display:inline" data-confirm="Hapus kategori <?=e($c['nama'])?>?" data-confirm-title="Hapus Kategori" data-confirm-ok="Hapus" data-confirm-danger><input type="hidden" name="csrf" value="<?=e($csrf)?>"><input type="hidden" name="action" value="cat_delete"><input type="hidden" name="cid" value="<?=(int)$c['id']?>"><button class="btn btn-ghost btn-sm" type="submit">Hapus</button></form>
-            <?php endif; ?></span>
-        <?php endforeach; ?>
+                <!-- =================================================
+                     DAFTAR ARTIKEL
+                ================================================== -->
+
+                <section>
+
+                    <div class="blog-section-heading">
+
+                        <div>
+                            <h2>Jelajahi Artikel</h2>
+
+                            <p>
+                                Cerita dan informasi untuk menemani waktu santaimu.
+                            </p>
+                        </div>
+
+                    </div>
+
+                    <!-- KATEGORI -->
+
+                    <div class="blog-filter">
+
+                        <?php foreach ($categories as $category): ?>
+
+                            <a
+                                href="<?= blogEscape(blogUrl([
+                                            'category' => $category === 'Semua' ? '' : $category,
+                                            'page' => 1
+                                        ])) ?>"
+                                class="blog-category
+                                <?= (
+                                    ($selectedCategory === '' && $category === 'Semua') ||
+                                    $selectedCategory === $category
+                                ) ? 'active' : '' ?>">
+
+                                <?= blogEscape($category) ?>
+
+                            </a>
+
+                        <?php endforeach; ?>
+
+                    </div>
+
+                    <!-- PENCARIAN -->
+
+                    <form
+                        method="GET"
+                        action="blog.php"
+                        class="blog-search">
+
+                        <?php if ($selectedCategory !== ''): ?>
+
+                            <input
+                                type="hidden"
+                                name="category"
+                                value="<?= blogEscape($selectedCategory) ?>">
+
+                        <?php endif; ?>
+
+                        <input
+                            type="text"
+                            name="q"
+                            value="<?= blogEscape($keyword) ?>"
+                            placeholder="Cari artikel atau berita..."
+                            autocomplete="off">
+
+                        <button type="submit" aria-label="Cari artikel">
+                            <i class="bi bi-search"></i>
+                        </button>
+
+                    </form>
+
+                    <!-- GRID ARTIKEL -->
+
+                    <?php if (count($displayArticles) > 0): ?>
+
+                        <div class="blog-grid">
+
+                            <?php foreach ($displayArticles as $article): ?>
+
+                                <article class="blog-card">
+
+                                    <a
+                                        href="blog.php?artikel=<?= urlencode($article['slug']) ?>"
+                                        class="blog-card-image">
+
+                                        <img
+                                            src="<?= blogEscape($article['image']) ?>"
+                                            alt="<?= blogEscape($article['title']) ?>"
+                                            loading="lazy">
+
+                                        <span class="blog-card-category">
+                                            <?= blogEscape($article['category']) ?>
+                                        </span>
+
+                                    </a>
+
+                                    <div class="blog-card-body">
+
+                                        <div class="article-meta">
+
+                                            <span>
+                                                <i class="bi bi-calendar3 me-1"></i>
+                                                <?= date(
+                                                    'd M Y',
+                                                    strtotime($article['date'])
+                                                ) ?>
+                                            </span>
+
+                                            <span>
+                                                <i class="bi bi-clock me-1"></i>
+                                                <?= (int) $article['read_time'] ?> menit
+                                            </span>
+
+                                        </div>
+
+                                        <h3>
+
+                                            <a
+                                                href="blog.php?artikel=<?= urlencode($article['slug']) ?>">
+
+                                                <?= blogEscape($article['title']) ?>
+
+                                            </a>
+
+                                        </h3>
+
+                                        <p>
+                                            <?= blogEscape($article['excerpt']) ?>
+                                        </p>
+
+                                        <div class="blog-card-footer">
+
+                                            <span>
+                                                Djakarta Parfum Journal
+                                            </span>
+
+                                            <a
+                                                href="blog.php?artikel=<?= urlencode($article['slug']) ?>"
+                                                class="blog-read-link">
+
+                                                Baca Artikel
+                                                <i class="bi bi-arrow-right"></i>
+
+                                            </a>
+
+                                        </div>
+
+                                    </div>
+
+                                </article>
+
+                            <?php endforeach; ?>
+
+                        </div>
+
+                    <?php else: ?>
+
+                        <div class="blog-empty">
+
+                            <i class="bi bi-search"></i>
+
+                            <h3>Artikel tidak ditemukan</h3>
+
+                            <p>
+                                Coba gunakan kata kunci atau kategori lainnya.
+                            </p>
+
+                            <a href="blog.php" class="blog-button">
+                                Tampilkan Semua Artikel
+                            </a>
+
+                        </div>
+
+                    <?php endif; ?>
+
+                    <!-- PAGINATION -->
+
+                    <?php if ($totalPages > 1): ?>
+
+                        <div class="blog-pagination">
+
+                            <nav aria-label="Navigasi artikel">
+
+                                <ul class="pagination">
+
+                                    <?php if ($page > 1): ?>
+
+                                        <li class="page-item">
+
+                                            <a
+                                                class="page-link"
+                                                href="<?= blogEscape(blogUrl([
+                                                            'page' => $page - 1
+                                                        ])) ?>">
+
+                                                <i class="bi bi-chevron-left"></i>
+
+                                            </a>
+
+                                        </li>
+
+                                    <?php endif; ?>
+
+                                    <?php for ($i = 1; $i <= $totalPages; $i++): ?>
+
+                                        <li class="page-item <?= $i === $page ? 'active' : '' ?>">
+
+                                            <a
+                                                class="page-link"
+                                                href="<?= blogEscape(blogUrl([
+                                                            'page' => $i
+                                                        ])) ?>">
+
+                                                <?= $i ?>
+
+                                            </a>
+
+                                        </li>
+
+                                    <?php endfor; ?>
+
+                                    <?php if ($page < $totalPages): ?>
+
+                                        <li class="page-item">
+
+                                            <a
+                                                class="page-link"
+                                                href="<?= blogEscape(blogUrl([
+                                                            'page' => $page + 1
+                                                        ])) ?>">
+
+                                                <i class="bi bi-chevron-right"></i>
+
+                                            </a>
+
+                                        </li>
+
+                                    <?php endif; ?>
+
+                                </ul>
+
+                            </nav>
+
+                        </div>
+
+                    <?php endif; ?>
+
+                </section>
+
+            <?php endif; ?>
+
         </div>
-    </div>
-</section>
-<?php endif; ?>
-<?php require __DIR__ . '/_footer.php'; ?>
+    </main>
+
+    
+
+    <script src="../assets/vendor/bootstrap/bootstrap.bundle.min.js"></script>
+
+</body>
+
+</html>
